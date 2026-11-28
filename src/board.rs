@@ -282,6 +282,11 @@ impl Rng {
             self.next_u64() % n
         }
     }
+
+    /// 复制当前内部状态（评估时对多个网络重放同一随机序列用）。
+    pub fn clone_seed(&self) -> Self {
+        Rng { s: self.s }
+    }
 }
 
 #[cfg(test)]

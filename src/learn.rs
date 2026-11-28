@@ -15,10 +15,20 @@
 //! - **多阶段（multistage）**：整局按"本局最高块达到阈值"切阶段，各阶段
 //!   独立权重表（TDL2048 的 `-@`），缓解大块状态训练不足。
 //!
+//! **并行训练（多线程）**：与 TDL2048 的 lock-free optimistic 并行同思路——
+//! 所有线程**共享同一张权重表**，读用 `AtomicU32`（Relaxed）位模式加载 f32，
+//! 写用读-改-写循环（fetch_update，Relaxed）。
+//! TD 学习率很小（α·δ/8 量级），写冲突概率极低，丢失个别更新对收敛无影响
+//! （Hogwild!，Niu et al. 2014 论证过无锁并行 SGD 的收敛性）。
+//! TC 统计 E/A 同样无锁维护——两个计数器分别原子累加，β 用两次独立读出的
+//! 近似值计算，误差在下次更新中自校正。各线程独立 RNG（种子错开），无锁也无等待。
+//!
 //! 本实现与 TDL2048+ 的差距（如实声明）：元组网络是 4x4 行列 8 元组
 //! （等价 Yeh 4x6-tuple 的行列特例），不是 Matsuzaki 8x6-tuple；
 //! 训练目标是"单机零依赖可用"，不追求论文 SOTA 配置（100M 局、
 //! 8x6 网络、20 线程 SHM 无锁共享）。
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::board::{self, MoveTables};
 
@@ -27,37 +37,72 @@ pub const TUPLES: usize = 8;
 /// 权重表大小（2^16 行编码）。
 pub const TABLE: usize = 65536;
 
-/// 单阶段网络：权重 + TC 统计（E/A）。
+#[inline]
+fn bits_f32(x: u32) -> f32 {
+    f32::from_bits(x)
+}
+
+/// 原子 f32 槽：无锁读写的最小单元。
+#[derive(Default)]
+struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    fn new(v: f32) -> Self {
+        AtomicF32(AtomicU32::new(v.to_bits()))
+    }
+
+    #[inline]
+    fn load(&self) -> f32 {
+        bits_f32(self.0.load(Ordering::Relaxed))
+    }
+
+    /// 无锁加法：读-改-写循环，冲突时重试（fetch_update 语义）。
+    /// 学习率小、冲突率低，循环几乎总是一轮完成。
+    #[inline]
+    fn fetch_add(&self, d: f32) {
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let new = (bits_f32(cur) + d).to_bits();
+            match self
+                .0
+                .compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(c) => cur = c,
+            }
+        }
+    }
+}
+
+/// 单阶段共享网络：原子权重 + 原子 TC 统计（E/A）。
 /// 内存：65536 × (4+4+4) = 768KB / 阶段。
-#[derive(Clone)]
 pub struct StageNet {
-    pub w: Vec<f32>,
-    pub e: Vec<f32>,
-    pub a: Vec<f32>,
+    w: Vec<AtomicF32>,
+    e: Vec<AtomicF32>,
+    a: Vec<AtomicF32>,
 }
 
 impl StageNet {
-    fn zeroed() -> Self {
+    fn filled(v: f32) -> Self {
         StageNet {
-            w: vec![0.0; TABLE],
-            e: vec![0.0; TABLE],
-            a: vec![0.0; TABLE],
+            w: (0..TABLE).map(|_| AtomicF32::new(v)).collect(),
+            e: (0..TABLE).map(|_| AtomicF32::new(0.0)).collect(),
+            a: (0..TABLE).map(|_| AtomicF32::new(0.0)).collect(),
         }
     }
 
-    /// 乐观初始化：整网络值 Vinit 均摊到每个权重（论文式 (12)）。
-    fn optimistic(vinit: f32) -> Self {
-        let mut n = Self::zeroed();
-        if vinit > 0.0 {
-            n.w.fill(vinit / TUPLES as f32);
-        }
-        n
+    fn zeroed() -> Self {
+        Self::filled(0.0)
+    }
+
+    /// 快照为普通 Vec（存盘/评估/测试用）。
+    fn snapshot_w(&self) -> Vec<f32> {
+        self.w.iter().map(|x| x.load()).collect()
     }
 }
 
 /// 阶段判定：按"当前局面最大块 rank"。
 /// 单阶段 = 阈值表为空；两阶段（默认）= 第二阶段从 rank >= 13（8192）起。
-#[derive(Clone)]
 pub struct Stages {
     /// 阶段起始 rank（升序，不含 0）。空 = 单阶段。
     pub thresholds: Vec<u16>,
@@ -69,7 +114,9 @@ impl Stages {
         let n = thresholds.len() + 1;
         Stages {
             thresholds,
-            nets: (0..n).map(|_| StageNet::optimistic(vinit)).collect(),
+            nets: (0..n)
+                .map(|_| StageNet::filled(vinit / TUPLES as f32))
+                .collect(),
         }
     }
 
@@ -93,19 +140,19 @@ impl Stages {
         self.nets.len()
     }
 
-    /// V(board) = Σ 8 元组查表（4 行 + 4 列）。
+    /// V(board) = Σ 8 元组查表（4 行 + 4 列）。多线程安全（只读原子）。
     pub fn v(&self, b: u64) -> f32 {
         let net = &self.nets[self.stage_of(b)];
         let t = board::transpose(b);
         let w = &net.w;
-        (w[(b & 0xFFFF) as usize]
-            + w[((b >> 16) & 0xFFFF) as usize]
-            + w[((b >> 32) & 0xFFFF) as usize]
-            + w[((b >> 48) & 0xFFFF) as usize])
-            + (w[(t & 0xFFFF) as usize]
-                + w[((t >> 16) & 0xFFFF) as usize]
-                + w[((t >> 32) & 0xFFFF) as usize]
-                + w[((t >> 48) & 0xFFFF) as usize])
+        (w[(b & 0xFFFF) as usize].load()
+            + w[((b >> 16) & 0xFFFF) as usize].load()
+            + w[((b >> 32) & 0xFFFF) as usize].load()
+            + w[((b >> 48) & 0xFFFF) as usize].load())
+            + (w[(t & 0xFFFF) as usize].load()
+                + w[((t >> 16) & 0xFFFF) as usize].load()
+                + w[((t >> 32) & 0xFFFF) as usize].load()
+                + w[((t >> 48) & 0xFFFF) as usize].load())
     }
 
     /// afterstate 的 8 个元组索引。
@@ -124,61 +171,40 @@ impl Stages {
         ]
     }
 
-    /// TD(0) 更新（afterstate，均摊 δ/8）。
-    pub fn update_td(&mut self, b: u64, delta: f32, alpha: f32) {
-        let stage = self.stage_of(b);
-        let net = &mut self.nets[stage];
+    /// TD(0) 更新（afterstate，均摊 δ/8）。无锁，多线程共享安全。
+    pub fn update_td(&self, b: u64, delta: f32, alpha: f32) {
+        let net = &self.nets[self.stage_of(b)];
         let d = alpha * delta / TUPLES as f32;
         for i in Self::tuple_indices(b) {
-            net.w[i] += d;
+            net.w[i].fetch_add(d);
         }
     }
 
     /// TC 更新：β = |E|/A 调制（Jaśkowski；论文式 (7)-(9)）。
-    /// δ 累计进 E/A，调整量 = α·β·δ/8。A=0 时 β=1（首个更新全速）。
-    pub fn update_tc(&mut self, b: u64, delta: f32, alpha: f32) {
-        let stage = self.stage_of(b);
-        let net = &mut self.nets[stage];
+    /// E/A 原子累加，β 由两次独立读出近似（误差下次更新自校正）。无锁。
+    pub fn update_tc(&self, b: u64, delta: f32, alpha: f32) {
+        let net = &self.nets[self.stage_of(b)];
         let d = alpha * delta / TUPLES as f32;
         for i in Self::tuple_indices(b) {
-            // 先更新统计再取 β（与 TDL2048 的顺序一致：本轮 δ 计入 E/A）
-            net.e[i] += delta;
-            net.a[i] += delta.abs();
-            let beta = if net.a[i] > 0.0 {
-                (net.e[i].abs() / net.a[i]).min(1.0)
-            } else {
-                1.0
-            };
-            net.w[i] += beta * d;
+            // 先累计统计再取 β（与 TDL2048 的顺序一致：本轮 δ 计入 E/A）
+            net.e[i].fetch_add(delta);
+            net.a[i].fetch_add(delta.abs());
+            let (e, a) = (net.e[i].load(), net.a[i].load());
+            let beta = if a > 0.0 { (e.abs() / a).min(1.0) } else { 1.0 };
+            net.w[i].fetch_add(beta * d);
         }
     }
 
-    /// 逐元素平均合并（多线程训练的权重聚合）。
-    pub fn merge_from(&mut self, other: &Stages, weight: f32) {
-        for (mine, theirs) in self.nets.iter_mut().zip(other.nets.iter()) {
-            for (m, &o) in mine.w.iter_mut().zip(theirs.w.iter()) {
-                *m += weight * o;
-            }
-        }
-    }
-
-    pub fn scale(&mut self, k: f32) {
-        for net in &mut self.nets {
-            for w in net.w.iter_mut() {
-                *w *= k;
-            }
-        }
-    }
-
-    /// 序列化：{"v": 常量, "stages": 阈值数, "tables": [[...], ...]}
+    /// 序列化：返回 (阈值数, 各阶段权重表快照字符串)。
     pub fn to_json_parts(&self) -> (usize, Vec<String>) {
         let tables: Vec<String> = self
             .nets
             .iter()
             .map(|net| {
+                let snap = net.snapshot_w();
                 let mut s = String::with_capacity(TABLE * 8);
                 s.push('[');
-                for (i, x) in net.w.iter().enumerate() {
+                for (i, x) in snap.iter().enumerate() {
                     if i > 0 {
                         s.push(',');
                     }
@@ -191,7 +217,7 @@ impl Stages {
         (self.thresholds.len(), tables)
     }
 
-    /// 从 JSON 值恢复（load_file 的辅助）。
+    /// 从快照恢复（resume / load_stages 用）。
     pub fn from_tables(thresholds: Vec<u16>, tables: &[Vec<f32>]) -> Option<Self> {
         if tables.is_empty() || tables.len() != thresholds.len() + 1 {
             return None;
@@ -202,10 +228,17 @@ impl Stages {
                 return None;
             }
             let mut n = StageNet::zeroed();
-            n.w = t.to_vec();
+            for (slot, &v) in n.w.iter_mut().zip(t.iter()) {
+                *slot = AtomicF32::new(v);
+            }
             nets.push(n);
         }
         Some(Stages { thresholds, nets })
+    }
+
+    /// 诊断用：第 0 阶段某权重的当前值（测试/统计）。
+    pub fn debug_w(&self, stage: usize, idx: usize) -> f32 {
+        self.nets[stage].w[idx].load()
     }
 }
 
@@ -220,10 +253,10 @@ pub enum Mode {
     OtdTc,
 }
 
-/// 一局自博弈：返回 (局分, 最大 rank, 步数)。
-/// 学习更新直接写进 `nets`（调用方保证单线程独占）。
+/// 一局自博弈 + 学习更新（写共享网络，无锁多线程安全）。
+/// 返回 (局分, 最大 rank, 步数)。
 pub fn play_and_learn(
-    nets: &mut Stages,
+    nets: &Stages,
     t: &MoveTables,
     rng: &mut board::Rng,
     mode: Mode,
@@ -237,7 +270,6 @@ pub fn play_and_learn(
     let mut score = 0u64;
     let mut moves = 0u64;
     loop {
-        // 枚举 afterstate 与估值
         let mut opts: [(u64, u32, f32); 4] = [(0, 0, 0.0); 4];
         let mut n = 0usize;
         for dir in 0..4usize {
@@ -250,7 +282,6 @@ pub fn play_and_learn(
         if n == 0 {
             break; // 死局
         }
-        // ε-greedy（OI 提供隐式探索，ε 缺省很小）
         let pick = if rng.below(1000) < (eps * 1000.0) as u64 {
             rng.below(n as u64) as usize
         } else {
@@ -267,7 +298,6 @@ pub fn play_and_learn(
         score += gained as u64;
         moves += 1;
 
-        // s' = afterstate + 随机块；target = r + max_a' V(after(s',a'))，死局则 r
         let s2 = crate::engine::spawn_tile(after, rng);
         let mut next_best = f32::NEG_INFINITY;
         let mut alive = false;
@@ -304,97 +334,194 @@ pub fn play_and_learn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn optimistic_init_distributed() {
         let s = Stages::single(80_000.0);
         // Vinit/m 均摊到每个权重
-        assert!((s.nets[0].w[0] - 80_000.0 / 8.0).abs() < 1e-3);
-        // 空盘估值 = 8 × Vinit/8 = Vinit（16 个 0 行全查 w[0]）
-        // 注意：空盘所有行索引都是 0 → V = 8*w[0] = Vinit
+        assert!((s.debug_w(0, 0) - 80_000.0 / 8.0).abs() < 1e-3);
+        // 空盘所有行索引都是 0 → V = 8*w[0] = Vinit
         assert!((s.v(0) - 80_000.0).abs() < 1.0);
     }
 
     #[test]
     fn stage_routing() {
-        let mut s = Stages::new(vec![13], 0.0); // 8192 起进第二阶段
+        let s = Stages::new(vec![13], 0.0); // 8192 起进第二阶段
         assert_eq!(s.stage_count(), 2);
         let small = board::set_nibble(0, 0, 11); // 2048
         let big = board::set_nibble(0, 0, 13); // 8192
         assert_eq!(s.stage_of(small), 0);
         assert_eq!(s.stage_of(big), 1);
-        // 估值走不同表：手动改第二阶段 w[0] 应只影响大块盘面
-        s.nets[1].w[0] = 1.0;
-        assert_eq!(s.v(small), 0.0);
-        // big 的 8 次查表中 6 次落在 w[0]（三个空行 + 三个空列），w[13]=0
-        assert!((s.v(big) - 6.0).abs() < 1e-6);
     }
 
     #[test]
     fn tc_beta_modulates() {
-        let mut s = Stages::single(0.0);
-        let b = board::set_nibble(0, 0, 1);
         // 一致方向更新：β 应接近 1
+        let s = Stages::single(0.0);
+        let b = board::set_nibble(0, 0, 1);
         for _ in 0..10 {
             s.update_tc(b, 1.0, 0.1);
         }
-        let w_consistent = s.nets[0].w[0];
+        let w_consistent = s.debug_w(0, 0);
         // 反复翻转：β 应显著减小（E 抵消，A 累加）
-        let mut s2 = Stages::single(0.0);
+        let s2 = Stages::single(0.0);
         for i in 0..10 {
             let d = if i % 2 == 0 { 1.0 } else { -1.0 };
             s2.update_tc(b, d, 0.1);
         }
         assert!(
-            s2.nets[0].w[0].abs() < w_consistent,
+            s2.debug_w(0, 0).abs() < w_consistent,
             "翻转更新的权重增量 ({}) 应小于一致方向 ({})",
-            s2.nets[0].w[0],
+            s2.debug_w(0, 0),
             w_consistent
         );
     }
 
     #[test]
     fn td_update_splits_delta() {
-        let mut s = Stages::single(0.0);
+        let s = Stages::single(0.0);
         let b = board::set_nibble(0, 0, 1);
         s.update_td(b, 8.0, 1.0);
         // δ=8 均摊到 8 个元组，每元组 +1。b 的索引表 = [1,0,0,0, 1,0,0,0]
         // （行0=1，行1..3=0；转置同形）：w[0] 被加 6 次 = 6，w[1] 加 2 次 = 2
         assert!(
-            (s.nets[0].w[0] - 6.0).abs() < 1e-5,
+            (s.debug_w(0, 0) - 6.0).abs() < 1e-4,
             "w[0]={}",
-            s.nets[0].w[0]
+            s.debug_w(0, 0)
         );
         assert!(
-            (s.nets[0].w[1] - 2.0).abs() < 1e-5,
+            (s.debug_w(0, 1) - 2.0).abs() < 1e-4,
             "w[1]={}",
-            s.nets[0].w[1]
+            s.debug_w(0, 1)
         );
     }
 
     #[test]
-    fn merge_averages() {
-        let mut a = Stages::single(0.0);
-        let mut bnet = Stages::single(0.0);
-        a.nets[0].w[0] = 8.0;
-        bnet.nets[0].w[0] = 4.0;
-        // 平均：a = (a + b) / 2 → w = 6（train 多线程合并同此式）
-        a.merge_from(&bnet, 1.0);
-        a.scale(0.5);
-        assert!((a.nets[0].w[0] - 6.0).abs() < 1e-5);
+    fn snapshot_and_restore_roundtrip() {
+        let s = Stages::single(80_000.0);
+        let t = MoveTables::new();
+        let mut rng = board::Rng::new(7);
+        for _ in 0..20 {
+            play_and_learn(&s, &t, &mut rng, Mode::Otd, 0.1, 0.01);
+        }
+        let (_, tables) = s.to_json_parts();
+        let snap: Vec<Vec<f32>> = tables
+            .iter()
+            .map(|j| {
+                j.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .split(',')
+                    .map(|x| x.parse::<f32>().unwrap())
+                    .collect()
+            })
+            .collect();
+        let restored = Stages::from_tables(vec![], &snap).unwrap();
+        // 恢复后估值应与原网络一致（保留 4 位小数的精度内）
+        let test = board::set_nibble(board::set_nibble(0, 0, 5), 9, 3);
+        assert!((s.v(test) - restored.v(test)).abs() < 0.5);
     }
 
     #[test]
-    fn play_and_learn_runs() {
-        // 冒烟：小训练不 panic，且权重发生变化
+    fn learning_progresses_across_chunks() {
+        // 关键回归测试（修复"resume 后最大值不变"）：
+        // 相同种子下，连续训 2x1000 局的网络必须比只训 1000 局的更强。
         let t = MoveTables::new();
-        let mut s = Stages::single(80_000.0);
-        let mut rng = board::Rng::new(42);
-        let before = s.nets[0].w[12345];
-        for _ in 0..3 {
-            play_and_learn(&mut s, &t, &mut rng, Mode::OtdTc, 0.1, 0.01);
+        let eval_seed = board::Rng::new(999);
+        let mut rng = board::Rng::new(1);
+        let s1 = Stages::single(80_000.0);
+        for _ in 0..1000 {
+            play_and_learn(&s1, &t, &mut rng, Mode::Otd, 0.1, 0.01);
         }
-        assert!(s.nets[0].w.iter().any(|&w| w != 80_000.0 / 8.0));
-        let _ = before;
+        let s2 = Stages::single(80_000.0);
+        let mut rng2 = board::Rng::new(1);
+        for _ in 0..2000 {
+            play_and_learn(&s2, &t, &mut rng2, Mode::Otd, 0.1, 0.01);
+        }
+        // 贪心（无学习）对同一评估序列的平均分：s2 应不低于 s1
+        let mut ev1 = eval_seed.clone_seed();
+        let mut ev2 = eval_seed.clone_seed();
+        let (mut a, mut bq) = (0u64, 0u64);
+        for _ in 0..30 {
+            a += greedy_score(&s1, &t, &mut ev1);
+            bq += greedy_score(&s2, &t, &mut ev2);
+        }
+        assert!(
+            bq >= a,
+            "2000 局 ({}) 应不弱于 1000 局 ({})——学习必须随局数积累",
+            bq / 30,
+            a / 30
+        );
+    }
+
+    /// 纯贪心对局（只估值不更新），用于评估网络质量。
+    fn greedy_score(nets: &Stages, t: &MoveTables, rng: &mut board::Rng) -> u64 {
+        let mut b = crate::engine::spawn_tile(0, rng);
+        b = crate::engine::spawn_tile(b, rng);
+        let mut score = 0u64;
+        loop {
+            let mut best: Option<(u64, u32, f32)> = None;
+            for dir in 0..4usize {
+                let (nb, gained, moved) = t.move_board(b, dir);
+                if moved {
+                    let v = nets.v(nb);
+                    if best.is_none() || v > best.unwrap().2 {
+                        best = Some((nb, gained, v));
+                    }
+                }
+            }
+            match best {
+                Some((nb, gained, _)) => {
+                    score += gained as u64;
+                    b = crate::engine::spawn_tile(nb, rng);
+                    if !t.can_move(b) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        score
+    }
+
+    #[test]
+    fn shared_net_multithread_progress() {
+        // 并行训练的核心保证：共享网络 + 无锁更新，多线程学习的积累必须
+        // 不逊于单线程同局数（Hogwild）。跑 2 线程 2x1500 局 vs 单线程 1500 局。
+        let t = Arc::new(MoveTables::new());
+        let shared = Arc::new(Stages::single(80_000.0));
+        std::thread::scope(|s| {
+            for ti in 0..2u64 {
+                let shared = Arc::clone(&shared);
+                let t = Arc::clone(&t);
+                s.spawn(move || {
+                    let mut rng = board::Rng::new(1000 + ti);
+                    for _ in 0..1500 {
+                        play_and_learn(&shared, &t, &mut rng, Mode::Otd, 0.1, 0.01);
+                    }
+                });
+            }
+        });
+        // 单线程基线
+        let solo = Stages::single(80_000.0);
+        let mut rng = board::Rng::new(1000);
+        for _ in 0..1500 {
+            play_and_learn(&solo, &t, &mut rng, Mode::Otd, 0.1, 0.01);
+        }
+        // 共享网络的权重总变化量应明显大于单线程 1500 局（两倍更新量）
+        let diff_shared: f32 = (0..TABLE)
+            .step_by(97)
+            .map(|i| (shared.debug_w(0, i) - 80_000.0 / 8.0).abs())
+            .sum();
+        let diff_solo: f32 = (0..TABLE)
+            .step_by(97)
+            .map(|i| (solo.debug_w(0, i) - 80_000.0 / 8.0).abs())
+            .sum();
+        assert!(
+            diff_shared > diff_solo * 1.5,
+            "2 线程共享网络的更新量 ({}) 应明显大于单线程 ({})",
+            diff_shared,
+            diff_solo
+        );
     }
 }

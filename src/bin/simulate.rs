@@ -2,6 +2,7 @@
 //!
 //! 运行 `simulate --help` 查看全部参数。min_ms = 0 表示全自动思考预算（与网页默认一致）。
 //! `--dg` 启用 tile-downgrading expectimax（TDL2048+ 的 Tile-DG）。
+//! `--quiet` 只输出汇总（CI / 批量评估，避免逐局/逐步日志撑爆显示）。
 
 use ai2048::board::{MoveTables, Rng};
 use ai2048::color::{self, ColorMode, Theme};
@@ -17,6 +18,7 @@ const USAGE: &str = "\
   --seed N         随机种子（默认 1）
   --ref-depth N    大于 0 时改用纯递归 expectimax 走固定 N 层（定位引擎差异用）
   --weights PATH   TD 学习权重文件，不存在则用内置权重（默认 weights.json）
+  --quiet          静默模式：只打印最后汇总（CI / 批量评估用，避免日志爆量）
   --theme T        配色口味: mocha | latte（默认 mocha）
   --color C        颜色开关: auto | always | never
   --version, -V    显示版本
@@ -29,6 +31,7 @@ fn main() {
     let mut seed = 1u64;
     let mut ref_depth_arg = 0u8;
     let mut dg = false;
+    let mut quiet = false;
     let mut weights_path = String::from("weights.json");
     let mut cli_color = ColorMode::Auto;
     let mut cli_theme: Option<Theme> = None;
@@ -39,6 +42,7 @@ fn main() {
             "--min-ms" => min_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--max-depth" => max_depth = args.next().and_then(|v| v.parse().ok()).unwrap_or(12),
             "--dg" => dg = true,
+            "--quiet" | "-q" => quiet = true,
             "--seed" => seed = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--ref-depth" => ref_depth_arg = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--weights" => weights_path = args.next().unwrap_or_else(|| "weights.json".into()),
@@ -184,7 +188,7 @@ fn main() {
             };
             match picked {
                 Some(r) => {
-                    if g == 1 && (gmoves < 25 || gmoves % 200 == 0) {
+                    if !quiet && g == 1 && (gmoves < 25 || gmoves % 200 == 0) {
                         eprintln!(
                             "  move {:>4}: dir={} depth={} nodes={:>9} ms={:>4} score={}",
                             gmoves, r.dir, r.depth, r.nodes, r.ms, gscore
@@ -226,13 +230,15 @@ fn main() {
         if o.max_rank >= 13 {
             n8192 += 1;
         }
-        eprintln!(
-            "局 {:>4}: 分数 {:>7}  最高块 {:>5}  步数 {:>4}",
-            g,
-            o.score,
-            1 << o.max_rank,
-            o.moves
-        );
+        if !quiet {
+            eprintln!(
+                "局 {:>4}: 分数 {:>7}  最高块 {:>5}  步数 {:>4}",
+                g,
+                o.score,
+                1 << o.max_rank,
+                o.moves
+            );
+        }
     }
 
     let nps = (tot_nodes * 1000).checked_div(tot_ms).unwrap_or(0);

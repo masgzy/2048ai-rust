@@ -3,21 +3,23 @@ name: Train
 # 在 GitHub Actions 里跑 2048 TD 强化学习训练，产出 weights.json 附件。
 #
 # 菜单（workflow_dispatch 表单）可调：
-#   max_minutes  最大训练时间（分钟），到点自动保存并结束
-#   games        训练局数，0 = 不限（一直训到 max_minutes 用完）
-#   threads      并行线程数（默认 1，见下方说明）
+#   max_minutes  最大训练时间（分钟），到点自动保存并结束（train 内置软限时）
+#   games        训练局数，0 = 不限（训到 max_minutes 用完）
+#   threads      并行线程数（所有线程共享网络无锁更新，线性加速）
 #   mode         otd-tc / otd / otc
 #   alpha/eps/ptc/vinit/stages/seed 训练超参
-#   chunk_games  每段局数（分段是为了时间可控 + 每段落一次盘）
+#   save_minutes 定期存档间隔（分钟；runner 被 kill 也不丢已完成进度）
+#   eval_games   训练结束后 simulate 评估的局数（0 = 不评估）
 #   binary_source  prebuilt（默认，用最新 Linux amd64 预编译产物）/ source（源码编译）
 #   source_run_id 预编译产物所在的 build 运行 ID（留空 = 自动取最近一次成功的 build）
 #   resume_run_id 从上一次训练运行的附件里接着训（留空 = 从零开始）
-#   eval_games   训练结束后用 simulate 评估的对局数（0 = 不评估）
 #
-# 说明：train 只在**跑完时**写一次权重，没有信号处理、也不接受 --games 0。
-# 因此这里用「分段训练 + --resume 续训」实现时间预算：
-#   每段正常结束 -> 原子替换 weights.json（可续训，可上传）；
-#   某段被时间截断 -> 丢弃该段半成品，保留上一段完整权重。
+# 说明：train ≥ alpha.2 内置了长跑支持，本 workflow 不再做分段循环：
+#   - --time-minutes 软限时：到点停止开新局、存档、正常退出；
+#   - --games 0 不限局数，训满时间预算；
+#   - 定期存档：权重先写 .tmp 再原子改名，任何时刻中断都保留上一份完整权重；
+#   - --progress 300：每 5 分钟一行进度，日志不会撑爆 Actions 显示；
+#   - resume 时 games 为累计值、RNG 种子按进度错开，不会重放同一批对局。
 
 on:
   workflow_dispatch:
@@ -28,14 +30,14 @@ on:
         default: "240"
         type: string
       games:
-        description: "训练局数（0 = 不限，直到 max_minutes 用完）"
+        description: "训练局数（0 = 不限，训到 max_minutes 用完）"
         required: true
         default: "0"
         type: string
       threads:
-        description: "并行线程数（默认 1；>1 时上游实现每轮把各线程网络与主网络平均，会稀释已学到的权重）"
+        description: "并行线程数（共享网络无锁更新）"
         required: false
-        default: "1"
+        default: "4"
         type: string
       mode:
         description: "学习器"
@@ -73,10 +75,10 @@ on:
         required: false
         default: "1"
         type: string
-      chunk_games:
-        description: "每段局数（每段结束落一次盘）"
+      save_minutes:
+        description: "定期存档间隔（分钟）"
         required: false
-        default: "200000"
+        default: "5"
         type: string
       binary_source:
         description: "训练器来源"
@@ -87,7 +89,7 @@ on:
       source_run_id:
         description: "预编译产物所在的 build 运行 ID（留空 = 自动取最近一次成功的 build）"
         required: false
-        default: "46051031700"
+        default: ""
         type: string
       resume_run_id:
         description: "从该训练运行的 weights 附件接着训（留空 = 从零开始）"
@@ -121,7 +123,7 @@ jobs:
     env:
       MAX_MINUTES: ${{ inputs.max_minutes || '240' }}
       GAMES: ${{ inputs.games || '0' }}
-      THREADS: ${{ inputs.threads || '1' }}
+      THREADS: ${{ inputs.threads || '4' }}
       MODE: ${{ inputs.mode || 'otd-tc' }}
       ALPHA: ${{ inputs.alpha || '0.1' }}
       EPS: ${{ inputs.eps || '0.01' }}
@@ -129,7 +131,7 @@ jobs:
       VINIT: ${{ inputs.vinit || '80000' }}
       STAGES: ${{ inputs.stages || '8192' }}
       SEED: ${{ inputs.seed || '1' }}
-      CHUNK_GAMES: ${{ inputs.chunk_games || '200000' }}
+      SAVE_MINUTES: ${{ inputs.save_minutes || '5' }}
       BINARY_SOURCE: ${{ inputs.binary_source || 'prebuilt' }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id || '' }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id || '' }}
@@ -145,7 +147,7 @@ jobs:
           fail=0
           is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
           for pair in "MAX_MINUTES:$MAX_MINUTES" "GAMES:$GAMES" "THREADS:$THREADS" \
-                      "CHUNK_GAMES:$CHUNK_GAMES" "EVAL_GAMES:$EVAL_GAMES" "SEED:$SEED"; do
+                      "SEED:$SEED" "SAVE_MINUTES:$SAVE_MINUTES" "EVAL_GAMES:$EVAL_GAMES"; do
             name="${pair%%:*}"; value="${pair#*:}"
             if ! is_uint "$value"; then
               echo "::error::$name 必须是非负整数，当前为 '$value'"; fail=1
@@ -160,11 +162,11 @@ jobs:
           if is_uint "$THREADS" && [ "$THREADS" -lt 1 ]; then
             echo "::error::threads 必须 >= 1"; fail=1
           fi
-          if is_uint "$CHUNK_GAMES" && [ "$CHUNK_GAMES" -lt 1 ]; then
-            echo "::error::chunk_games 必须 >= 1"; fail=1
+          if is_uint "$GAMES" && [ "$GAMES" -eq 0 ] && is_uint "$MAX_MINUTES" && [ "$MAX_MINUTES" -eq 0 ]; then
+            echo "::error::games=0（不限局数）必须搭配 max_minutes >= 1"; fail=1
           fi
           [ "$fail" -eq 0 ] || exit 1
-          echo "训练配置: 最长 ${MAX_MINUTES} 分钟 / 局数 $([ "$GAMES" -eq 0 ] && echo 不限 || echo "$GAMES") / 线程 $THREADS / 模式 $MODE / 每段 $CHUNK_GAMES 局"
+          echo "训练配置: 最长 ${MAX_MINUTES} 分钟 / 局数 $([ "$GAMES" -eq 0 ] && echo 不限 || echo "$GAMES") / 线程 $THREADS / 模式 $MODE / 存档间隔 ${SAVE_MINUTES} 分钟"
 
       - name: 获取训练器（Linux amd64）
         id: bin
@@ -241,152 +243,52 @@ jobs:
           TRAIN_BIN: ${{ steps.bin.outputs.train }}
           RESUME_WEIGHTS: ${{ steps.resume.outputs.file }}
         run: |
-          cat > "$RUNNER_TEMP/train_loop.sh" <<'SCRIPT'
-          #!/usr/bin/env bash
-          # 分段训练 + 续训 + 时间预算控制
           set -uo pipefail
-
-          MAX_MINUTES="${MAX_MINUTES}"
-          GAMES="${GAMES}"
-          THREADS="${THREADS}"
-          MODE="${MODE}"
-          ALPHA="${ALPHA}"
-          EPS="${EPS}"
-          PTC="${PTC}"
-          VINIT="${VINIT}"
-          STAGES="${STAGES}"
-          SEED="${SEED}"
-          CHUNK_GAMES="${CHUNK_GAMES}"
-          TRAIN_BIN="${TRAIN_BIN}"
-          RESUME_WEIGHTS="${RESUME_WEIGHTS:-}"
-
-          WORK="$RUNNER_TEMP/train"
-          mkdir -p "$WORK"
-          WEIGHTS="$WORK/weights.json"       # 当前有效权重（每次成功落盘后原子替换）
-          NEXT="$WORK/weights.next.json"     # 本段训练产物（成功后才采纳）
-          LOG="$RUNNER_TEMP/train.log"
-
-          if [ -n "$RESUME_WEIGHTS" ] && [ -s "$RESUME_WEIGHTS" ]; then
-            cp -f "$RESUME_WEIGHTS" "$WEIGHTS"
-            echo "已载入起始权重: $WEIGHTS ($(stat -c%s "$WEIGHTS") 字节)"
-          fi
-
-          START=$(date +%s)
-          DEADLINE=$((START + MAX_MINUTES * 60))
-          PTC_PCT=$(awk -v p="$PTC" 'BEGIN{printf "%d", (p*100)+0.5}')
-          # stages 传 none / single 表示单阶段
+          cd "$GITHUB_WORKSPACE"
+          # stages 传空串 = 单阶段
           case "$STAGES" in none|single) STAGES="";; esac
-          DONE=0
           RESUME_ARG=""
-          ROUND=0
-
-          while :; do
-            NOW=$(date +%s)
-            REMAIN=$((DEADLINE - NOW))
-            if [ "$REMAIN" -le 10 ]; then
-              echo "时间预算已用尽（${MAX_MINUTES} 分钟）"
-              break
-            fi
-
-            if [ "$GAMES" -gt 0 ]; then
-              LEFT=$((GAMES - DONE))
-              if [ "$LEFT" -le 0 ]; then
-                echo "已完成目标局数 $DONE"
-                break
-              fi
-              CHUNK=$CHUNK_GAMES
-              [ "$CHUNK" -gt "$LEFT" ] && CHUNK=$LEFT
-              if [ "$MODE" = "otd-tc" ]; then
-                # 按全局局号切 TC 微调段（分段训练下仍保持与单次训练一致的阶段划分）
-                TC_START=$(( GAMES * (100 - PTC_PCT) / 100 ))
-                if [ "$DONE" -ge "$TC_START" ]; then
-                  PHASE="otc"
-                else
-                  PHASE="otd"
-                  if [ $((DONE + CHUNK)) -gt "$TC_START" ]; then
-                    CHUNK=$((TC_START - DONE))
-                    [ "$CHUNK" -le 0 ] && { PHASE="otc"; }
-                  fi
-                fi
-              else
-                PHASE="$MODE"
-              fi
-            else
-              CHUNK=$CHUNK_GAMES
-              PHASE="$MODE"
-            fi
-            [ "$CHUNK" -le 0 ] && break
-
-            echo ">>> 第 $((ROUND + 1)) 段：$CHUNK 局 / 模式 $PHASE / 剩余预算 ${REMAIN}s / 已完成 $DONE 局"
-            rc=0
-            timeout --signal=TERM --kill-after=15s "$REMAIN" \
-              "$TRAIN_BIN" \
-                --games "$CHUNK" \
-                --threads "$THREADS" \
-                --merge-every 250 \
-                --mode "$PHASE" \
-                --alpha "$ALPHA" \
-                --eps "$EPS" \
-                --vinit "$VINIT" \
-                --stages "$STAGES" \
-                --seed "$SEED" \
-                --out "$NEXT" \
-                $RESUME_ARG 2>&1 | tee -a "$LOG"
-            rc=${PIPESTATUS[0]}
-
-            case "$rc" in
-              0) ;;
-              124|143|137)
-                echo "本段因时间预算被终止；保留上一段完整权重，丢弃本段半成品"
-                rm -f "$NEXT"
-                REMAIN=0
-                ;;
-              *)
-                echo "::error::训练进程异常退出 (rc=$rc)，见日志 $LOG"
-                exit "$rc"
-                ;;
-            esac
-            [ "$REMAIN" -eq 0 ] && break
-
-            if [ ! -s "$NEXT" ]; then
-              echo "::error::本段没有产出权重文件"
-              exit 1
-            fi
-            mv -f "$NEXT" "$WEIGHTS"
-            DONE=$((DONE + CHUNK))
-            RESUME_ARG="--resume $WEIGHTS"
-            ROUND=$((ROUND + 1))
-            echo "<<< 第 $ROUND 段完成，累计 $DONE 局"
-          done
-
-          ELAPSED=$(( $(date +%s) - START ))
-          if [ -s "$WEIGHTS" ]; then
-            # 把 JSON 里的 games 修正为累计局数
-            jq --argjson g "$DONE" '.games = $g' "$WEIGHTS" > "$WORK/weights.fixed.json" \
-              && mv -f "$WORK/weights.fixed.json" "$WEIGHTS"
-            cp -f "$WEIGHTS" "$GITHUB_WORKSPACE/weights.json"
-            cp -f "$LOG" "$GITHUB_WORKSPACE/train.log" 2>/dev/null || true
-            RATE=0
-            [ "$ELAPSED" -gt 0 ] && RATE=$((DONE / ELAPSED))
-            {
-              echo "## 训练结果"
-              echo ""
-              echo "| 项目 | 值 |"
-              echo "| --- | --- |"
-              echo "| 完成局数 | $DONE |"
-              echo "| 用时 | $((ELAPSED / 60)) 分 $((ELAPSED % 60)) 秒 |"
-              echo "| 平均速度 | $RATE 局/秒 |"
-              echo "| 段数 | $ROUND |"
-              echo "| 模式 | $MODE（alpha=$ALPHA eps=$EPS ptc=$PTC vinit=$VINIT stages=$STAGES） |"
-              echo "| 权重文件 | weights.json（$(stat -c%s "$WEIGHTS") 字节） |"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "训练结束：$DONE 局 / ${ELAPSED}s，权重已保存"
-          else
-            echo "::error::训练结束但没有产出权重"
-            exit 1
+          [ -n "$RESUME_WEIGHTS" ] && [ -s "$RESUME_WEIGHTS" ] && RESUME_ARG="--resume $RESUME_WEIGHTS"
+          # --time-minutes 软限时 + 定期存档 + 低频进度（每 5 分钟一行）
+          # --games 0 表示不限局数，训满时间预算
+          timeout --signal=TERM --kill-after=120s $((MAX_MINUTES * 60 + 300)) \
+            "$TRAIN_BIN" \
+              --games "$GAMES" \
+              --time-minutes "$MAX_MINUTES" \
+              --threads "$THREADS" \
+              --save-minutes "$SAVE_MINUTES" \
+              --progress 300 \
+              --mode "$MODE" \
+              --alpha "$ALPHA" \
+              --eps "$EPS" \
+              --vinit "$VINIT" \
+              --stages "$STAGES" \
+              --seed "$SEED" \
+              --out weights.json \
+              $RESUME_ARG 2>&1 | tee train.log
+          rc=${PIPESTATUS[0]}
+          # timeout 只兜底（train 自身到点会正常退出）；若真被 TERM，
+          # 定期存档也保留了最近的完整权重，不算失败。
+          if [ "$rc" -ne 0 ] && [ ! -s weights.json ]; then
+            echo "::error::训练异常退出 (rc=$rc) 且没有产出权重"
+            exit "$rc"
           fi
-          SCRIPT
-          bash "$RUNNER_TEMP/train_loop.sh"
+          [ -s weights.json ] || { echo "::error::训练结束但没有产出权重"; exit 1; }
+
+          DONE=$(python3 -c "import json;print(json.load(open('weights.json'))['games'])")
+          SIZE=$(stat -c%s weights.json)
+          {
+            echo "## 训练结果"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 累计局数 | $DONE |"
+            echo "| 时间预算 | ${MAX_MINUTES} 分钟 |"
+            echo "| 线程 | $THREADS |"
+            echo "| 模式 | $MODE（alpha=$ALPHA eps=$EPS ptc=$PTC vinit=$VINIT stages=$STAGES） |"
+            echo "| 权重文件 | weights.json（${SIZE} 字节） |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "训练结束：累计 $DONE 局，权重已保存"
 
       - name: 评估（simulate）
         env:
@@ -401,8 +303,9 @@ jobs:
             echo "没有可用的 simulate，跳过评估"
             exit 0
           fi
-          "$SIM_BIN" --games "$EVAL_GAMES" --weights "$GITHUB_WORKSPACE/weights.json" --seed 7 \
-            | tee -a "$GITHUB_WORKSPACE/train.log" || true
+          # --quiet 只输出汇总，避免逐局日志刷屏
+          "$SIM_BIN" --games "$EVAL_GAMES" --weights "$GITHUB_WORKSPACE/weights.json" \
+            --seed 7 --quiet | tee -a "$GITHUB_WORKSPACE/train.log" || true
 
       - name: 上传权重附件
         uses: actions/upload-artifact@v7
