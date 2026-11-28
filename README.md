@@ -20,7 +20,7 @@
 ---
 
 单文件 Go 版的完全 Rust 重构。**零第三方依赖**（纯 `std`），任何能装 Rust 的平台都能编译，
-包括 Android/Termux 与 arm64。当前版本 **v1.0.0-alpha.1**（见 [CHANGELOG](CHANGELOG.md)）。
+包括 Android/Termux 与 arm64。当前版本 **v1.0.0-alpha.2**（见 [CHANGELOG](CHANGELOG.md)）。
 
 ![网页界面](docs/screenshot.png)
 
@@ -91,17 +91,17 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 从 [Releases](https://github.com/masgzy/2048ai-rust/releases) 下载对应平台的压缩包，
 每个包内含 `ai2048`（服务器）、`simulate`（基准）、`train`（训练器）、README、LICENSE 与 `SHA256SUMS`。
 
-| 平台 | 文件（v1.0.0-alpha.1） | 形态 |
+| 平台 | 文件（v1.0.0-alpha.2） | 形态 |
 | --- | --- | --- |
-| Linux x86_64 | `ai2048-1.0.0-alpha.1-linux_amd64.tar.gz` | musl 纯静态，任何发行版直接跑 |
-| Windows x64 | `ai2048-1.0.0-alpha.1-windows_amd64.zip` | `ai2048.exe` |
-| Android arm64（Termux） | `ai2048-1.0.0-alpha.1-android_arm64.tar.gz` | bionic 动态链接，16KB 页对齐 |
-| Android armv7 | `ai2048-1.0.0-alpha.1-android_armv7.tar.gz` | 同上 |
-| Android x86 / x86-64 | `ai2048-1.0.0-alpha.1-android_x86[_-64].tar.gz` | 同上（模拟器） |
+| Linux x86_64 | `ai2048-1.0.0-alpha.2-linux_amd64.tar.gz` | musl 纯静态，任何发行版直接跑 |
+| Windows x64 | `ai2048-1.0.0-alpha.2-windows_amd64.zip` | `ai2048.exe` |
+| Android arm64（Termux） | `ai2048-1.0.0-alpha.2-android_arm64.tar.gz` | bionic 动态链接，16KB 页对齐 |
+| Android armv7 | `ai2048-1.0.0-alpha.2-android_armv7.tar.gz` | 同上 |
+| Android x86 / x86-64 | `ai2048-1.0.0-alpha.2-android_x86[_-64].tar.gz` | 同上（模拟器） |
 
 ```bash
-tar xzf ai2048-1.0.0-alpha.1-linux_amd64.tar.gz
-cd ai2048-1.0.0-alpha.1-linux_amd64
+tar xzf ai2048-1.0.0-alpha.2-linux_amd64.tar.gz
+cd ai2048-1.0.0-alpha.2-linux_amd64
 sha256sum -c SHA256SUMS          # 校验完整性
 ./ai2048                          # 默认监听 127.0.0.1:8080
 ```
@@ -211,7 +211,7 @@ bash termux.sh --build                 # 或手动：
 > LLVM 自动向量化即可利用；预编译二进制按通用 aarch64 目标出包以兼容所有机型，
 > 自编译加 `target-cpu=native` 可针对你的 SoC（骁龙/天璣/麒麟）进一步优化。
 >
-> 预编译文件为 v1.0.0-alpha.1 源码的构建产物，已通过 ELF 结构校验（纯静态、无解释器、aarch64），
+> 预编译文件为 v1.0.0-alpha.2 源码的构建产物（tag 构建产物以此为准），
 > 但构建环境不是 Android 手机，未在真机上运行验证；如遇问题请用方式二自行编译。
 
 ## 网页界面（经典 2048 风格）
@@ -255,7 +255,7 @@ curl -i -N --http1.1 http://127.0.0.1:8080/ws \
 服务端 → 客户端：
 
 ```json
-{"type":"hello","cores":8,"weights":"内置启发式","version":"1.0.0-alpha.1","engine":"rust-bitboard-expectimax"}
+{"type":"hello","cores":8,"weights":"内置启发式","version":"1.0.0-alpha.2","engine":"rust-bitboard-expectimax"}
 {"type":"move","id":7,"dir":1,"score":1489264.0,"depth":9,"nodes":3260280,"ms":105,"budget":100,"nps":31050285}
 {"type":"error","id":99,"error":"非法方块值 3（必须为 2 的幂且 <= 32768）"}
 ```
@@ -311,22 +311,35 @@ IEEE TG 2021）同源：
   后 10% 切 TC 微调快速收敛（`--ptc` 可调）。
 - **多阶段（multistage）**：默认两阶段（本局出现 8192 后切第二张权重表，
   `--stages 8192,16384` 可开三阶段），缓解大块状态训练样本不足。
-- **多线程**：`--threads N` 每线程独立网络自博弈（无锁竞争），
-  每 `--merge-every` 局全网络平均合并（TDL2048 的 20 线程 lock-free
-  optimistic 并行的保守变体）。2 vCPU 沙盒实测 4 线程吞吐 ×2.25。
+- **多线程**：`--threads N` 所有线程**共享同一张权重表**做无锁原子更新
+  （Hogwild / TDL2048 的 lock-free optimistic 并行），学习随局数单调积累，
+  2 vCPU 沙盒实测 2 线程吞吐翻倍。
+- **长跑支持（CI / 挂机）**：
+  - `--time-minutes M` 软时限：到点停止开新局、存档、正常退出；
+  - `--games 0` 不限局数，训满时间预算；
+  - `--save-minutes M` 定期存档（默认 5 分钟）：权重先写 `<out>.tmp` 再
+    原子改名，任何时刻被 kill（含 `kill -9`）都不丢已完成进度；
+  - `--progress S` 进度行按时间触发（默认 60 秒一行，`0` = 静默）。
+- **resume 语义**：`games` 为累计局数；续训种子按累计进度错开
+  （不重放旧对局）；OTD→TC 切换按总目标计算，分段续训与一次跑完等价。
 - 价值函数与引擎评估同构：V(board) = Σ(4 行 + 4 列) 查同一张 65536 项表
 - 产出 `weights.json`，`ai2048` 服务器启动时**自动加载**（页脚显示"评估: TD 学习权重"）
 
 ```bash
 # 快速体验（弱，仅供验证流程）
 cargo run --release --bin train -- --games 500
-# 认真训练：4 线程 100 万局（实测约 19k 局/秒/2vCPU；更强机器线性加速）
+# 认真训练：4 线程 100 万局（更强机器线性加速）
 cargo run --release --bin train -- --games 1000000 --threads 4 --out weights.json
+# CI / 挂机：训满 240 分钟自动存档退出；每 5 分钟落盘一次；每分钟一行进度
+cargo run --release --bin train -- --games 0 --time-minutes 240 --threads 4 \
+  --save-minutes 5 --progress 60
 # 纯 OTC / 纯 OTD / 单阶段
 cargo run --release --bin train -- --games 50000 --mode otc
 cargo run --release --bin train -- --games 50000 --mode otd --stages ""
-# 断点续训（多阶段文件向后兼容单阶段旧格式）
+# 断点续训（games 累计；种子自动错开，不重放旧对局）
 cargo run --release --bin train -- --games 50000 --resume weights.json
+# GitHub Actions 里跑：仓库 "Train" 工作流（Actions 页手动触发），
+# 产物以附件上传，后续运行可用 resume_run_id 从上次附件接着练。
 ```
 
 **与 TDL2048+ 的差距（如实声明）**：本实现是零依赖单二进制工程的教学级配置，
@@ -338,7 +351,7 @@ cargo run --release --bin train -- --games 50000 --resume weights.json
 参数错误（未知参数、`--games 0`）会打印用法并以退出码 2 结束；`train --help` 列出全部参数。
 
 诚实预期：TD 线性价值函数需要数万局才能逼近甚至超过手调启发式；
-训练期间可用 `simulate` 随时评估（见下）。不训练也完全不影响使用——
+训练期间可用 `simulate` 随时评估（批量评估加 `--quiet` 只看汇总；见下）。不训练也完全不影响使用——
 默认的 nneonneo 式启发式 + expectimax 已经是 2048 公认最强算法组合。
 
 ## Tile-downgrading 搜索（TDL2048+ 的 Tile-DG）
@@ -465,13 +478,13 @@ Android 必须是带 `/system/bin/linker` 的 PIE 且段对齐 ≥ 16KB，否则
 | `windows_386` | `i686-pc-windows-msvc` | 占位，未在 CI 中验证 |
 | `windows_arm64` | `aarch64-pc-windows-msvc` | 占位，未在 CI 中验证 |
 
-**发布**：推送形如 `v1.0.0-alpha.1` 的标签（必须等于 `v` + `Cargo.toml` 的 `version`，否则中止）后，
+**发布**：推送形如 `v1.0.0-alpha.2` 的标签（必须等于 `v` + `Cargo.toml` 的 `version`，否则中止）后，
 全部目标构建成功、且同一提交的 CI 已通过，才自动创建 GitHub Release：
 `ai2048-<版本>-<名称>.tar.gz`（Windows 为 `.zip`）与汇总的 `SHA256SUMS`。
 解包后用包内的 `SHA256SUMS` 校验：`sha256sum -c SHA256SUMS`。
 
 ```bash
-git tag v1.0.0-alpha.1 && git push origin v1.0.0-alpha.1     # 版本号以 Cargo.toml 为准
+git tag v1.0.0-alpha.2 && git push origin v1.0.0-alpha.2     # 版本号以 Cargo.toml 为准
 ```
 
 ## 相比 Go 版修复的 Bug 与优化

@@ -8,35 +8,53 @@ alpha 阶段次版本号表示一次不保证兼容的迭代；正式 1.0.0 起�
 
 ## [Unreleased]
 
+## [1.0.0-alpha.2] - 2026-11-28
+
+### 修复
+
+- **多线程训练学习不积累（严重）**：此前每线程独立网络自博弈、定期与主网络
+  平均合并。合并后主网络被拉回初始值附近（各线程从乐观初始化重新开始，
+  平均会稀释已学到的权重），表现为"训练几小时后最高分/平均分不再变化"。
+  重写为 TDL2048 的 lock-free optimistic 并行：**所有线程共享同一张权重表**，
+  读用原子加载、写用 CAS 循环（Hogwild），无锁无线程间等待，学习随局数
+  单调积累（回归测试 `shared_net_multithread_progress` 锁定该行为）。
+- **resume 后重放同一批对局（严重）**：续训未改变 RNG 种子，第二次起每个
+  分段都重放上一次运行的相同对局序列，网络见不到新数据。现在续训种子按
+  累计局数错开（`seed + games_done + 线程序号混入`），且权重文件中的
+  `games` 为累计局数，续训在其上继续。
+- `train --resume` 的 OTD→TC 切换点按总目标局数计算，分段续训与一次
+  跑完的阶段性等价。
+
 ### 新增
 
-- **多线程训练**：`train --threads N`。每线程独立网络自博弈（无锁竞争），
-  每 `--merge-every` 局（默认 250）全网络平均合并——TDL2048 的 20 线程
-  lock-free optimistic 并行的保守变体。2 vCPU 沙盒实测 4 线程吞吐 ×2.25。
-- **OTD / OTC / OTD+TC 学习器**（`src/learn.rs`，方法族与 TDL2048+ 同源，
-  Guei et al. IEEE TG 2021）：
+- **长时训练（CI / 挂机）支持**：
+  - `train --time-minutes M`：软时限，到点停止开新局、存档、正常退出；
+  - `train --games 0`：不限局数，训满时间预算（须搭配 `--time-minutes`）；
+  - `train --save-minutes M`：定期存档（默认 5 分钟），权重先写 `<out>.tmp`
+    再原子改名，任何时刻被 kill（含 `kill -9`）都不丢已完成进度；
+  - `train --progress S`：进度行按时间触发（默认 60 秒一行，`0` = 静默），
+    长跑日志不再按局数刷屏。
+- `simulate --quiet`：只打印最终汇总，CI 批量评估不再逐局/逐步刷日志。
+- **GitHub Actions 训练工作流**（`.github/workflows/train.yml`）：手动触发
+  （`workflow_dispatch` 表单：时间预算 / 局数 / 线程 / 学习器 / 超参 / 续训
+  来源运行等），产出 `weights.json` + `train.log` 附件；支持从上一次训练
+  运行的附件续训。依赖上述 train 新参数，不再做分段循环。
+
+### 变更
+
+- `train --merge-every` 参数移除（共享网络后无意义）。
+- OTD / OTC / OTD+TC 学习器、多阶段网络、Tile-DG 搜索、CLI 配色为
+  alpha.1 之后已合入的既有功能（原 Unreleased 条目并入本节）：
   - 乐观初始化 `--vinit`（默认 80000，均摊到 8 元组）；
   - TC 学习：逐权重 β = |E|/A 调制有效学习率；
   - OTD+TC 两阶段（默认）：前 90% 局 OTD、后 10% TC 微调（`--ptc`）；
-  - `--mode otd | otc | otd-tc` 显式选择。
-- **多阶段网络**：`--stages 8192`（默认两阶段）或 `--stages 8192,16384`
-  （三阶段）；各阶段独立权重表，缓解大块状态训练样本不足。
-  权重文件新增多阶段格式（`tables` 数组），**旧单阶段文件仍可加载**；
-  服务器/评估取第一阶段表。
-- **Tile-downgrading 搜索**（`simulate --dg`）：根盘面存在 32768+ 大块且
-  存在缺失中间块时，把大于最大缺失块的块减半后在降级盘面上搜索
-  （TDL2048+ 的 Tile-DG，论文 IV-C.3）。
-- **CLI 配色**（`src/color.rs`，Catppuccin Mocha/Latte）：
-  - 色值内置自官方 palette v3.0.0（零依赖工程不引 crate）；
-  - 语义化样式（title/success/warn/error/info/muted/path/number/keyword）
-    + ASCII 符号前缀（OK/X/!/i）；
-  - 降级链：`--color=never` > `NO_COLOR`(非空) > `TERM=dumb` > `CLICOLOR=0`
-    > `--color=always` > `FORCE_COLOR`/`CLICOLOR_FORCE` > TTY 自动探测；
-    `TERM=dumb` 即使 FORCE_COLOR 也不出 ANSI；降级后零 ANSI 残留；
-  - `train` / `simulate` / `ai2048` 均支持 `--theme` / `--color`，
-    服务器日志同步着色。
+  - `--mode otd | otc | otd-tc` 显式选择；
+  - `--stages 8192`（默认两阶段）或 `--stages 8192,16384`（三阶段），
+    权重文件多阶段格式（`tables` 数组），旧单阶段文件仍可加载；
+  - `simulate --dg` tile-downgrading（TDL2048+ 论文 IV-C.3）；
+  - Catppuccin Mocha/Latte 配色与完整降级链（`NO_COLOR`/`TERM=dumb` 等）。
 
-### 修复
+### 修复（既有）
 
 - Tile-DG 的"最大缺失块"判定：原实现只处理"从最大块往下连续缺失"的情况，
   在中间块缺失（如 256 缺而 512~16384 都在）时会误判为无缺失；
